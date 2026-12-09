@@ -2,14 +2,32 @@
 
 package me.hellrevenger.jsmacroskotlinscript.script.library.api
 
+import com.google.common.collect.MapMaker
+import me.hellrevenger.jsmacroskotlinscript.JsMacrosKotlinScript
+import me.hellrevenger.jsmacroskotlinscript.script.library.ctransform.preprocessor.Bootstrap
 import net.bytebuddy.ByteBuddy
+import net.bytebuddy.ClassFileVersion
 import net.bytebuddy.description.method.MethodDescription
 import net.bytebuddy.description.modifier.Visibility
+import net.bytebuddy.description.type.TypeDescription
 import net.bytebuddy.dynamic.TypeResolutionStrategy
+import net.bytebuddy.dynamic.scaffold.InstrumentedType
 import net.bytebuddy.implementation.FieldAccessor
+import net.bytebuddy.implementation.Implementation
 import net.bytebuddy.implementation.InvocationHandlerAdapter
+import net.bytebuddy.implementation.bytecode.ByteCodeAppender
+import net.bytebuddy.implementation.bytecode.Removal
+import net.bytebuddy.implementation.bytecode.StackManipulation
+import net.bytebuddy.implementation.bytecode.member.MethodInvocation
+import net.bytebuddy.implementation.bytecode.member.MethodReturn
+import net.bytebuddy.implementation.bytecode.member.MethodVariableAccess
+import net.bytebuddy.jar.asm.MethodVisitor
+import net.bytebuddy.utility.JavaConstant
+import net.lenni0451.classtransform.utils.Types
 import net.lenni0451.classtransform.utils.tree.BasicClassProvider
 import org.jetbrains.kotlin.descriptors.runtime.structure.wrapperByPrimitive
+import java.lang.invoke.CallSite
+import java.lang.invoke.ConstantCallSite
 import java.lang.invoke.MethodHandles
 import java.lang.invoke.MethodType
 import java.lang.reflect.Field
@@ -187,10 +205,108 @@ private fun <T> Any._getUnsafeField(field: Field): KMutableProperty0<T> {
     return fake::fakeField
 }
 
-fun <T : Any> Any._wrapProxy(clazz: KClass<T>) = wrapProxy(clazz.java, this)
-fun <T> Any._wrapProxy(clazz: Class<T>) = wrapProxy(clazz, this)
+fun <T : Any> Any._wrapProxy(clazz: KClass<T>) = wrapProxyV2(clazz.java, this)
+fun <T> Any._wrapProxy(clazz: Class<T>) = wrapProxyV2(clazz, this)
 
 const val handlerName = "handler$"
+
+private fun <T> wrapProxyV2(clazz: Class<T>, delegate: Any): T {
+    // not InvokeDynamic because wanna work on multiple methods at the same time
+    return ByteBuddy(ClassFileVersion.JAVA_V21).subclass(clazz).method { method0 ->
+            delegate.javaClass.declaredMethods.any { method1 ->
+                MethodDescription.ForLoadedMethod(method1).asSignatureToken().equals(method0.asSignatureToken())
+            }
+        }.intercept(DynamicInvokeDynamic.bootstrap(delegate))
+        .make(TypeResolutionStrategy.Lazy.INSTANCE).load(clazz.classLoader).loaded.newInstance() as T
+}
+
+class DynamicInvokeDynamic(private val key: String, val drop: Boolean = false) : Implementation.Composable {
+    companion object {
+        val map = MapMaker().weakValues().makeMap<String, Any>()
+
+        val objectType: TypeDescription = TypeDescription.ForLoadedType.of(Any::class.java)
+        val bootstrapMethodDescription = MethodDescription.ForLoadedMethod(DynamicInvokeDynamic::class.java.declaredMethods.first { it.name == "bootstrapMethod" && it.isStatic() })
+
+        fun bootstrap(delegate: Any): DynamicInvokeDynamic {
+            val key = delegate::class.java.name
+            map[key] = delegate
+            return DynamicInvokeDynamic(key)
+        }
+
+        @JvmStatic
+        fun bootstrapMethod(lookup: MethodHandles.Lookup, name: String, methodType: MethodType, owner: String, desc: String, flag: Int): CallSite {
+            val key = "$owner|$name|$desc|$flag"
+            Bootstrap.callSites[key]?.let { return it }
+
+            val instance = map[owner]!!
+            val klass = if (flag > 0) instance::class.java else instance as Class<*>
+
+            val argumentTypes = Types.argumentTypes(desc)
+            val method = try {
+                klass.getDeclaredMethod(name, *methodType.parameterArray())
+            } catch (e: NoSuchMethodException) {
+                klass.declaredMethods.find { it.name == name && Types.argumentTypes(it).contentEquals(argumentTypes) }
+            }
+
+            if (method == null) {
+                JsMacrosKotlinScript.LOG.error("Could not find method $name($desc)")
+                throw NoSuchMethodException("$name($desc)")
+            }
+            method.trySetAccessible()
+
+            val handle = lookup.unreflect(method).let {
+                if (flag > 0) {
+                    it.bindTo(instance)
+                } else {
+                    it
+                }
+            }.asType(methodType)
+            return ConstantCallSite(handle).apply {
+                Bootstrap.callSites[key] = this
+            }
+        }
+    }
+
+    val constantOwner: JavaConstant = JavaConstant.Simple.ofLoaded(key)
+
+    override fun andThen(implementation: Implementation) =
+        Implementation.Compound(DynamicInvokeDynamic(key, true), implementation)
+
+    override fun andThen(implementation: Implementation.Composable) =
+        Implementation.Compound.Composable(DynamicInvokeDynamic(key, true), implementation)
+
+    override fun appender(implementationTarget: Implementation.Target) = Appender(implementationTarget.instrumentedType)
+
+    override fun prepare(instrumentedType: InstrumentedType) = instrumentedType
+
+    inner class Appender(instrumentedType: TypeDescription) : ByteCodeAppender {
+        override fun apply(
+            methodVisitor: MethodVisitor,
+            implementationContext: Implementation.Context,
+            instrumentedMethod: MethodDescription
+        ): ByteCodeAppender.Size {
+            val constantDesc = JavaConstant.Simple.ofLoaded(instrumentedMethod.descriptor)
+            val constantFlag = JavaConstant.Simple.ofLoaded(if (instrumentedMethod.isStatic) 0 else 1)
+            val returnType = instrumentedMethod.returnType.asErasure()
+
+            val size = StackManipulation.Compound(
+                MethodVariableAccess.allArgumentsOf(instrumentedMethod),
+                MethodInvocation.invoke(bootstrapMethodDescription).dynamic(
+                instrumentedMethod.name,
+                returnType,
+                instrumentedMethod.parameters.map { objectType },
+                listOf(constantOwner, constantDesc, constantFlag)
+                ),
+                if (drop) {
+                    Removal.of(returnType)
+                } else {
+                    MethodReturn.of(returnType)
+                }
+            ).apply(methodVisitor, implementationContext)
+            return ByteCodeAppender.Size(size.maximalSize, instrumentedMethod.stackSize)
+        }
+    }
+}
 
 private fun <T> wrapProxy(clazz: Class<T>, delegate: Any): T {
     return ByteBuddy().subclass(clazz)

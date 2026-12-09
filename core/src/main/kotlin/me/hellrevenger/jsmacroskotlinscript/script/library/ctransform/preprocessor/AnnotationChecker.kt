@@ -105,24 +105,25 @@ class AnnotationChecker(val manager: TransformerManager) : ForEachMethodPreproce
                 val candidates = mutableSetOf<String>()
                 val declaration = ASMUtils.splitMemberDeclaration(cTarget.target)
                 when (cTarget.value) {
-                    CTargetType.FIELD, CTargetType.GET_FIELD, CTargetType.PUT_FIELD -> {
+                    CTargetType.FIELD, CTargetType.GET_FIELD, CTargetType.PUT_FIELD,
+                    CTargetType.SIMPLE_FIELD, CTargetType.SIMPLE_GET_FIELD, CTargetType.SIMPLE_PUT_FIELD -> {
                         val name = declaration?.name ?: cTarget.target
                         for (inst in methodNode.instructions.iterator()) {
                             if (inst !is FieldInsnNode || inst.name != name) continue
                             // owner=package/Class desc=LClass;
-                            if (cTarget.value.isIn(CTargetType.FIELD, CTargetType.GET_FIELD)) {
+                            if (cTarget.value.isIn(CTargetType.FIELD, CTargetType.GET_FIELD, CTargetType.SIMPLE_FIELD, CTargetType.SIMPLE_GET_FIELD)) {
                                 if (inst.opcode.isIn(Opcodes.GETFIELD, Opcodes.GETSTATIC)) {
                                     candidates.add("${inst.owner}.${inst.name}:${inst.desc}")
                                 }
                             }
-                            if (cTarget.value.isIn(CTargetType.FIELD, CTargetType.PUT_FIELD)) {
+                            if (cTarget.value.isIn(CTargetType.FIELD, CTargetType.PUT_FIELD, CTargetType.SIMPLE_FIELD, CTargetType.SIMPLE_PUT_FIELD)) {
                                 if (inst.opcode.isIn(Opcodes.PUTFIELD, Opcodes.PUTSTATIC)) {
                                     candidates.add("${inst.owner}.${inst.name}:${inst.desc}")
                                 }
                             }
                         }
                     }
-                    CTargetType.INVOKE -> {
+                    CTargetType.INVOKE, CTargetType.SIMPLE_INVOKE -> {
                         val name = declaration?.name ?: cTarget.target
                         // owner=package/Class desc=(LClass;)LClass;
                         for (inst in methodNode.instructions.iterator()) {
@@ -130,10 +131,17 @@ class AnnotationChecker(val manager: TransformerManager) : ForEachMethodPreproce
                             candidates.add("${inst.owner}.${inst.name}${inst.desc}")
                         }
                     }
+                    CTargetType.NEW, CTargetType.SIMPLE_NEW -> {
+                        for (inst in methodNode.instructions.iterator()) {
+                            if (inst !is MethodInsnNode || inst.name != "<init>") continue
+                            candidates.add("${inst.owner}${inst.desc}")
+                        }
+                    }
                 }
                 if (candidates.isNotEmpty()) {
                     throw IllegalArgumentException("$transformerName -> ${methodNode.name}: invalid CTarget: ${cTarget.target}, candidates: $candidates")
                 }
+                throw IllegalArgumentException("$transformerName -> ${methodNode.name}: invalid CTarget: ${cTarget.value} ${cTarget.target}")
             }
         }
     }

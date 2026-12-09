@@ -7,6 +7,7 @@ object MixinMain {
     fun process() {
         val manager = RuntimeMixin.createTransformManager()
         MixinClassLoader.init(manager)
-        manager.hookInstrumentation(instrumentation)
+        if (manager.registeredTransformer.isNotEmpty())
+            manager.hookInstrumentation(instrumentation)
     }
 }
